@@ -33,6 +33,7 @@ public class CacheClient {
 
     private static final long LOCAL_CACHE_MAXIMUM_SIZE = 10_000L;
     private static final long LOCAL_CACHE_TTL_MINUTES = 1L;
+    private static final long LOGICAL_CACHE_PHYSICAL_TTL_MULTIPLIER = 2L;
     private static final int CACHE_REBUILD_THREADS = 2;
     private static final int CACHE_REBUILD_QUEUE_CAPACITY = 100;
 
@@ -71,7 +72,8 @@ public class CacheClient {
         RedisData redisData = new RedisData();
         redisData.setData(value);
         redisData.setExpireTime(LocalDateTime.now().plusSeconds(unit.toSeconds(time)));
-        stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(redisData));
+        long physicalTtl = Math.multiplyExact(time, LOGICAL_CACHE_PHYSICAL_TTL_MULTIPLIER);
+        stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(redisData), physicalTtl, unit);
     }
 
     public <R, ID> R queryWithPassThrough(
@@ -149,9 +151,21 @@ public class CacheClient {
     }
 
     public void invalidate(String key) {
-        localCache.invalidate(key);
-        stringRedisTemplate.delete(key);
+        invalidateLocal(key);
+        try {
+            invalidateRedis(key);
+        } finally {
+            invalidateLocal(key);
+        }
         log.debug("CACHE INVALIDATE key={}", key);
+    }
+
+    public void invalidateLocal(String key) {
+        localCache.invalidate(key);
+    }
+
+    public void invalidateRedis(String key) {
+        stringRedisTemplate.delete(key);
     }
 
     public <R, ID> R queryWithMutex(

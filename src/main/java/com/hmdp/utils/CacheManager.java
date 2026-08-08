@@ -1,100 +1,78 @@
 package com.hmdp.utils;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hmdp.config.KafkaConfig;
 import com.hmdp.dto.CacheUpdateMessage;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Component;
+import org.springframework.util.concurrent.ListenableFuture;
 
 import javax.annotation.Resource;
-import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Component
 public class CacheManager {
 
     @Resource
-    private StringRedisTemplate stringRedisTemplate;
+    private CacheClient cacheClient;
+
     @Resource
     private KafkaTemplate<String, Object> kafkaTemplate;
-    @Resource
-    private ObjectMapper objectMapper;
 
-    /**
-     * 更新缓存并发送消息到Kafka
-     */
-    public void updateCacheWithMessage(String key, Object value, Long expireTime, TimeUnit timeUnit) {
+    public void invalidateAfterCommit(CacheUpdateMessage message) {
+        String key = message.getCacheKey();
+        cacheClient.invalidateLocal(key);
         try {
-            // 先更新Redis缓存
-            stringRedisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(value), expireTime, timeUnit);
-
-            // 发送缓存更新消息
-            CacheUpdateMessage message = new CacheUpdateMessage(
-                    CacheUpdateMessage.TYPE_UPDATE, key, value, timeUnit.toSeconds(expireTime), 0
-            );
-            kafkaTemplate.send(KafkaConfig.CACHE_UPDATE_TOPIC, key, message);
-            log.info("缓存更新消息发送成功，key: {}", key);
-        } catch (Exception e) {
-            log.error("缓存更新失败，key: {}", key, e);
-            // 发送缓存清理消息作为兜底
-            sendCacheCleanMessage(key);
+            cacheClient.invalidateRedis(key);
+            log.info("CACHE INVALIDATE_SUCCESS eventId={}, key={}", message.getEventId(), key);
+        } catch (RuntimeException e) {
+            log.error("CACHE L2_INVALIDATE_FAILED eventId={}, key={}", message.getEventId(), key, e);
+            sendCacheCleanMessage(message);
+        } finally {
+            cacheClient.invalidateLocal(key);
         }
     }
 
     /**
-     * 删除缓存并发送消息到Kafka
-     */
-    public void deleteCacheWithMessage(String key) {
-        try {
-            // 先删除Redis缓存
-            stringRedisTemplate.delete(key);
-
-            // 发送缓存删除消息
-            CacheUpdateMessage message = new CacheUpdateMessage(
-                    CacheUpdateMessage.TYPE_DELETE, key, null, null, 0
-            );
-            kafkaTemplate.send(KafkaConfig.CACHE_CLEAN_TOPIC, key, message);
-            log.info("缓存删除消息发送成功，key: {}", key);
-        } catch (Exception e) {
-            log.error("缓存删除失败，key: {}", key, e);
-            // 发送缓存清理消息作为兜底
-            sendCacheCleanMessage(key);
-        }
-    }
-
-    /**
-     * 发送缓存清理消息（兜底机制）
-     */
-    public void sendCacheCleanMessage(String key) {
-        try {
-            CacheUpdateMessage message = new CacheUpdateMessage(
-                    CacheUpdateMessage.TYPE_DELETE, key, null, null, 0
-            );
-            kafkaTemplate.send(KafkaConfig.CACHE_CLEAN_TOPIC, key, message);
-            log.info("缓存清理消息发送成功，key: {}", key);
-        } catch (Exception e) {
-            log.error("缓存清理消息发送失败，key: {}", key, e);
-        }
-    }
-
-    /**
-     * 直接更新Redis缓存
-     */
-    public void updateCache(String key, Object value, Long expireTime, TimeUnit timeUnit) {
-        try {
-            stringRedisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(value), expireTime, timeUnit);
-        } catch (JsonProcessingException e) {
-            log.error("缓存序列化失败，key: {}", key, e);
-        }
-    }
-
-    /**
-     * 直接删除Redis缓存
+     * Used by the Kafka consumer. Redis failures deliberately propagate so the
+     * container error handler can seek and redeliver the record.
      */
     public void deleteCache(String key) {
-        stringRedisTemplate.delete(key);
+        cacheClient.invalidateLocal(key);
+        try {
+            cacheClient.invalidateRedis(key);
+        } finally {
+            cacheClient.invalidateLocal(key);
+        }
+    }
+
+    public void sendCacheCleanMessage(String key) {
+        sendCacheCleanMessage(CacheUpdateMessage.delete(key));
+    }
+
+    public void sendCacheCleanMessage(CacheUpdateMessage message) {
+        ListenableFuture<SendResult<String, Object>> future;
+        try {
+            future = kafkaTemplate.send(
+                    KafkaConfig.CACHE_CLEAN_TOPIC,
+                    message.getCacheKey(),
+                    message
+            );
+        } catch (RuntimeException e) {
+            log.error("CACHE CLEAN_SEND_REJECTED eventId={}, key={}",
+                    message.getEventId(), message.getCacheKey(), e);
+            return;
+        }
+
+        future.addCallback(
+                result -> log.info("CACHE CLEAN_SEND_SUCCESS eventId={}, key={}, partition={}, offset={}",
+                        message.getEventId(),
+                        message.getCacheKey(),
+                        result.getRecordMetadata().partition(),
+                        result.getRecordMetadata().offset()),
+                error -> log.error("CACHE CLEAN_SEND_FAILED eventId={}, key={}",
+                        message.getEventId(), message.getCacheKey(), error)
+        );
     }
 }

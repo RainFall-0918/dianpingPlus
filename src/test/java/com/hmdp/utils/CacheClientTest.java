@@ -92,6 +92,7 @@ class CacheClientTest {
         assertEquals(1, dbQueries.get());
         assertNotNull(redisStore.get(KEY));
         assertTrue(JSONUtil.parseObj(redisStore.get(KEY)).containsKey("expireTime"));
+        verify(valueOperations).set(eq(KEY), anyString(), eq(60L), eq(TimeUnit.MINUTES));
         verify(valueOperations, times(1)).get(KEY);
     }
 

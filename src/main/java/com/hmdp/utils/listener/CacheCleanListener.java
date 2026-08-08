@@ -18,26 +18,34 @@ public class CacheCleanListener {
     @Resource
     private CacheManager cacheManager;
 
-    // 监听缓存清理主题
-    @KafkaListener(topics = KafkaConfig.CACHE_CLEAN_TOPIC, groupId = "cache_clean_group")
+    @KafkaListener(
+            id = KafkaConfig.CACHE_CLEAN_LISTENER_ID,
+            topics = KafkaConfig.CACHE_CLEAN_TOPIC,
+            groupId = "cache_clean_group",
+            containerFactory = "cacheCleanKafkaListenerContainerFactory"
+    )
     public void listenCacheClean(ConsumerRecord<String, CacheUpdateMessage> record, Acknowledgment ack) {
-        String key = record.key();
         CacheUpdateMessage message = record.value();
-
-        log.info("接收到缓存清理消息，key: {}", key);
+        validate(message);
 
         try {
-            // 直接删除缓存（作为最终兜底机制）
             cacheManager.deleteCache(message.getCacheKey());
-            log.info("缓存清理成功，key: {}", message.getCacheKey());
+            ack.acknowledge();
+            log.info("CACHE CLEAN_SUCCESS eventId={}, key={}",
+                    message.getEventId(), message.getCacheKey());
+        } catch (RuntimeException e) {
+            log.error("CACHE CLEAN_FAILED eventId={}, key={}",
+                    message.getEventId(), message.getCacheKey(), e);
+            throw e;
+        }
+    }
 
-            // 手动确认消息
-            ack.acknowledge();
-        } catch (Exception e) {
-            log.error("缓存清理失败，key: {}", key, e);
-            // 即使清理失败也确认消息，避免消息堆积
-            // 依赖Redis的TTL机制作为最终兜底
-            ack.acknowledge();
+    private void validate(CacheUpdateMessage message) {
+        if (message == null
+                || !CacheUpdateMessage.TYPE_DELETE.equals(message.getType())
+                || message.getCacheKey() == null
+                || message.getCacheKey().trim().isEmpty()) {
+            throw new IllegalArgumentException("Invalid cache clean message: " + message);
         }
     }
 }

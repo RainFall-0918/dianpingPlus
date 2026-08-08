@@ -3,12 +3,14 @@ package com.hmdp.service.impl;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.dto.CacheUpdateMessage;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
 import com.hmdp.service.IShopService;
 import com.hmdp.utils.CacheClient;
 import com.hmdp.utils.constants.SystemConstants;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.geo.Distance;
 import org.springframework.data.geo.GeoResult;
 import org.springframework.data.geo.GeoResults;
@@ -34,6 +36,9 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Resource
     private CacheClient cacheClient;
 
+    @Resource
+    private ApplicationEventPublisher applicationEventPublisher;
+
     @Override
     public Result queryById(Long id) {
         // 解决缓存穿透
@@ -55,9 +60,11 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
             return Result.fail("店铺id不能为空");
         }
         // 1.更新数据库
-        updateById(shop);
-        // 2.删除缓存
-        cacheClient.invalidate(CACHE_SHOP_KEY + id);
+        if (!updateById(shop)) {
+            return Result.fail("店铺更新失败");
+        }
+        // 2. Register cache invalidation for transaction commit.
+        applicationEventPublisher.publishEvent(CacheUpdateMessage.delete(CACHE_SHOP_KEY + id));
         return Result.ok();
     }
 

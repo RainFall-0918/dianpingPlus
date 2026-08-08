@@ -36,9 +36,24 @@ spring:
         spring.json.trusted.packages: com.hmdp.dto
       auto-offset-reset: latest
       enable-auto-commit: false
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all
+      retries: 3
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 10000
+        request.timeout.ms: 3000
+        max.block.ms: 5000
     listener:
       ack-mode: manual_immediate
       concurrency: 3
+cache:
+  clean:
+    retry:
+      interval-ms: 1000
+      max-retries: 3
 mybatis-plus:
   type-aliases-package: com.hmdp.entity
 logging:
