@@ -4,181 +4,319 @@ import cn.hutool.core.util.BooleanUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
+import javax.annotation.PreDestroy;
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static com.hmdp.utils.constants.RedisConstants.CACHE_NULL_TTL;
 import static com.hmdp.utils.constants.RedisConstants.LOCK_SHOP_KEY;
+import static com.hmdp.utils.constants.RedisConstants.LOCK_SHOP_TTL;
 
 @Slf4j
 @Component
 public class CacheClient {
 
-    private final StringRedisTemplate stringRedisTemplate;
+    private static final long LOCAL_CACHE_MAXIMUM_SIZE = 10_000L;
+    private static final long LOCAL_CACHE_TTL_MINUTES = 1L;
+    private static final int CACHE_REBUILD_THREADS = 2;
+    private static final int CACHE_REBUILD_QUEUE_CAPACITY = 100;
 
-    private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
+    private static final DefaultRedisScript<Long> UNLOCK_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    + "return redis.call('del', KEYS[1]) else return 0 end",
+            Long.class
+    );
+
+    private final StringRedisTemplate stringRedisTemplate;
+    private final Cache<String, String> localCache;
+    private final ExecutorService cacheRebuildExecutor;
 
     public CacheClient(StringRedisTemplate stringRedisTemplate) {
         this.stringRedisTemplate = stringRedisTemplate;
+        this.localCache = Caffeine.newBuilder()
+                .maximumSize(LOCAL_CACHE_MAXIMUM_SIZE)
+                .expireAfterWrite(LOCAL_CACHE_TTL_MINUTES, TimeUnit.MINUTES)
+                .build();
+        this.cacheRebuildExecutor = new ThreadPoolExecutor(
+                CACHE_REBUILD_THREADS,
+                CACHE_REBUILD_THREADS,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(CACHE_REBUILD_QUEUE_CAPACITY),
+                new CacheRebuildThreadFactory(),
+                new ThreadPoolExecutor.AbortPolicy()
+        );
     }
 
     public void set(String key, Object value, Long time, TimeUnit unit) {
         stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(value), time, unit);
     }
 
-    // 缓存空值
-    public <R,ID> R queryWithPassThrough(
-            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback, Long time, TimeUnit unit){
-        String key = keyPrefix + id;
-        // 1.从redis查询商铺缓存
-        String json = stringRedisTemplate.opsForValue().get(key);
-        // 2.判断是否存在
-        if (StrUtil.isNotBlank(json)) {
-            // 3.存在，直接返回
-            return JSONUtil.toBean(json, type);
-        }
-        // 判断命中的是否是空值
-        if (json != null) {
-            // 返回一个错误信息
-            return null;
-        }
-
-        // 4.不存在，根据id查询数据库
-        R r = dbFallback.apply(id);
-        // 5.不存在，返回错误
-        if (r == null) {
-            // 将空值写入redis
-            stringRedisTemplate.opsForValue().set(key, "", CACHE_NULL_TTL, TimeUnit.MINUTES);
-            // 返回错误信息
-            return null;
-        }
-        // 6.存在，写入redis
-        this.set(key, r, time, unit);
-        return r;
-    }
-
-    // 逻辑过期
     public void setWithLogicalExpire(String key, Object value, Long time, TimeUnit unit) {
-        // 设置逻辑过期
         RedisData redisData = new RedisData();
         redisData.setData(value);
         redisData.setExpireTime(LocalDateTime.now().plusSeconds(unit.toSeconds(time)));
-        // 写入Redis
         stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(redisData));
     }
 
-    // 逻辑过期查询
-    public <R, ID> R queryWithLogicalExpire(
-            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback, Long time, TimeUnit unit) {
+    public <R, ID> R queryWithPassThrough(
+            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback,
+            Long time, TimeUnit unit) {
         String key = keyPrefix + id;
-        // 1.从redis查询商铺缓存
         String json = stringRedisTemplate.opsForValue().get(key);
-        // 2.判断是否存在
-        if (StrUtil.isBlank(json)) {
-            // 3.不存在，直接返回
+        if (StrUtil.isNotBlank(json)) {
+            return JSONUtil.toBean(json, type);
+        }
+        if (json != null) {
             return null;
         }
-        // 4.命中，需要先把json反序列化为对象
-        RedisData redisData = JSONUtil.toBean(json, RedisData.class);
-        R r = JSONUtil.toBean((JSONObject) redisData.getData(), type);
-        LocalDateTime expireTime = redisData.getExpireTime();
-        // 5.判断是否过期
-        if(expireTime.isAfter(LocalDateTime.now())) {
-            // 5.1.未过期，直接返回店铺信息
-            return r;
+
+        R value = dbFallback.apply(id);
+        if (value == null) {
+            cacheNull(key);
+            return null;
         }
-        // 5.2.已过期，需要缓存重建
-        // 6.缓存重建
-        // 6.1.获取互斥锁
-        String lockKey = LOCK_SHOP_KEY + id;
-        boolean isLock = tryLock(lockKey);
-        // 6.2.判断是否获取锁成功
-        if (isLock) {
-            // 6.3.成功，开启独立线程，实现缓存重建
-            CACHE_REBUILD_EXECUTOR.submit(() -> {
-                try {
-                    // 查询数据库
-                    R newR = dbFallback.apply(id);
-                    // 重建缓存
-                    this.setWithLogicalExpire(key, newR, time, unit);
-                } catch (Exception e) {
-                    log.error("缓存重建失败，key: {}", key, e);
-                } finally {
-                    // 释放锁
-                    unlock(lockKey);
-                }
-            });
-        } else {
-            // 获取锁失败，可能其他线程正在重建缓存
-            log.warn("获取锁失败，可能其他线程正在重建缓存，key: {}", key);
-        }
-        // 6.4.返回过期的商铺信息
-        return r;
+        set(key, value, time, unit);
+        return value;
     }
 
-    // 互斥锁
-    public <R, ID> R queryWithMutex(
-            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback, Long time, TimeUnit unit) {
+    public <R, ID> R queryWithLogicalExpire(
+            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback,
+            Long time, TimeUnit unit) {
         String key = keyPrefix + id;
-        // 1.从redis查询商铺缓存
-        String shopJson = stringRedisTemplate.opsForValue().get(key);
-        // 2.判断是否存在
-        if (StrUtil.isNotBlank(shopJson)) {
-            // 3.存在，直接返回
-            return JSONUtil.toBean(shopJson, type);
+
+        String localJson = localCache.getIfPresent(key);
+        if (localJson != null) {
+            log.debug("CACHE L1_HIT key={}", key);
+            return JSONUtil.toBean(localJson, type);
         }
-        // 判断命中的是否是空值
-        if (shopJson != null) {
-            // 返回一个错误信息
+
+        String redisJson = stringRedisTemplate.opsForValue().get(key);
+        if (redisJson == null) {
+            log.debug("CACHE L2_MISS key={}", key);
+            return loadFromDb(key, id, dbFallback, time, unit);
+        }
+        if (redisJson.isEmpty()) {
+            log.debug("CACHE L2_HIT_NULL key={}", key);
             return null;
         }
 
-        // 4.实现缓存重建
-        // 4.1.获取互斥锁
-        String lockKey = LOCK_SHOP_KEY + id;
-        R r = null;
+        R value;
+        LocalDateTime expireTime;
         try {
-            boolean isLock = tryLock(lockKey);
-            // 4.2.判断是否获取成功
-            if (!isLock) {
-                // 4.3.获取锁失败，休眠并重试
-                Thread.sleep(50);
-                return queryWithMutex(keyPrefix, id, type, dbFallback, time, unit);
+            JSONObject root = JSONUtil.parseObj(redisJson);
+            if (!isLogicalCacheValue(root)) {
+                R legacyValue = JSONUtil.toBean(redisJson, type);
+                setWithLogicalExpire(key, legacyValue, time, unit);
+                putLocal(key, legacyValue);
+                log.debug("CACHE L2_HIT_LEGACY key={}", key);
+                return legacyValue;
             }
-            // 4.4.获取锁成功，根据id查询数据库
-            r = dbFallback.apply(id);
-            // 5.不存在，返回错误
-            if (r == null) {
-                // 将空值写入redis
-                stringRedisTemplate.opsForValue().set(key, "", CACHE_NULL_TTL, TimeUnit.MINUTES);
-                // 返回错误信息
+
+            RedisData redisData = root.toBean(RedisData.class);
+            value = toBean(redisData.getData(), type);
+            expireTime = redisData.getExpireTime();
+        } catch (RuntimeException e) {
+            log.warn("CACHE L2_INVALID key={}, fallback to DB", key, e);
+            invalidate(key);
+            return loadFromDb(key, id, dbFallback, time, unit);
+        }
+
+        if (expireTime != null && expireTime.isAfter(LocalDateTime.now())) {
+            putLocal(key, value);
+            log.debug("CACHE L2_HIT key={}", key);
+            return value;
+        }
+
+        log.debug("CACHE L2_HIT_STALE key={}", key);
+        rebuildExpiredValue(key, id, dbFallback, time, unit);
+        return value;
+    }
+
+    public void invalidate(String key) {
+        localCache.invalidate(key);
+        stringRedisTemplate.delete(key);
+        log.debug("CACHE INVALIDATE key={}", key);
+    }
+
+    public <R, ID> R queryWithMutex(
+            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback,
+            Long time, TimeUnit unit) {
+        String key = keyPrefix + id;
+        String json = stringRedisTemplate.opsForValue().get(key);
+        if (StrUtil.isNotBlank(json)) {
+            return JSONUtil.toBean(json, type);
+        }
+        if (json != null) {
+            return null;
+        }
+
+        String lockKey = LOCK_SHOP_KEY + id;
+        String lockToken = tryLock(lockKey);
+        if (lockToken == null) {
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while waiting for cache rebuild", e);
+            }
+            return queryWithMutex(keyPrefix, id, type, dbFallback, time, unit);
+        }
+
+        try {
+            String latestJson = stringRedisTemplate.opsForValue().get(key);
+            if (StrUtil.isNotBlank(latestJson)) {
+                return JSONUtil.toBean(latestJson, type);
+            }
+            if (latestJson != null) {
                 return null;
             }
-            // 6.存在，写入redis
-            this.set(key, r, time, unit);
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
-        }finally {
-            // 7.释放锁
-            unlock(lockKey);
+
+            R value = dbFallback.apply(id);
+            if (value == null) {
+                cacheNull(key);
+                return null;
+            }
+            set(key, value, time, unit);
+            return value;
+        } finally {
+            unlock(lockKey, lockToken);
         }
-        // 8.返回
-        return r;
     }
 
-    private boolean tryLock(String key) {
-        Boolean flag = stringRedisTemplate.opsForValue().setIfAbsent(key, "1", 10, TimeUnit.SECONDS);
-        return BooleanUtil.isTrue(flag);
+    private <R, ID> R loadFromDb(
+            String key, ID id, Function<ID, R> dbFallback,
+            Long time, TimeUnit unit) {
+        log.debug("CACHE DB_FALLBACK key={}", key);
+        R value = dbFallback.apply(id);
+        if (value == null) {
+            cacheNull(key);
+            localCache.invalidate(key);
+            return null;
+        }
+        setWithLogicalExpire(key, value, time, unit);
+        putLocal(key, value);
+        return value;
     }
 
-    private void unlock(String key) {
-        stringRedisTemplate.delete(key);
+    private <R, ID> void rebuildExpiredValue(
+            String key, ID id, Function<ID, R> dbFallback,
+            Long time, TimeUnit unit) {
+        String lockKey = LOCK_SHOP_KEY + id;
+        String lockToken;
+        try {
+            lockToken = tryLock(lockKey);
+            if (lockToken == null) {
+                return;
+            }
+            String latestJson = stringRedisTemplate.opsForValue().get(key);
+            if (!isExpiredLogicalValue(latestJson)) {
+                unlock(lockKey, lockToken);
+                return;
+            }
+        } catch (RuntimeException e) {
+            log.warn("CACHE REBUILD_LOCK_FAILED key={}", key, e);
+            return;
+        }
+
+        try {
+            cacheRebuildExecutor.execute(() -> {
+                try {
+                    R newValue = dbFallback.apply(id);
+                    if (newValue == null) {
+                        cacheNull(key);
+                        localCache.invalidate(key);
+                    } else {
+                        setWithLogicalExpire(key, newValue, time, unit);
+                        putLocal(key, newValue);
+                    }
+                    log.debug("CACHE REBUILD_SUCCESS key={}", key);
+                } catch (RuntimeException e) {
+                    log.error("CACHE REBUILD_FAILED key={}", key, e);
+                } finally {
+                    unlock(lockKey, lockToken);
+                }
+            });
+            log.debug("CACHE REBUILD_SUBMITTED key={}", key);
+        } catch (RuntimeException e) {
+            unlock(lockKey, lockToken);
+            log.warn("CACHE REBUILD_REJECTED key={}", key, e);
+        }
+    }
+
+    private boolean isExpiredLogicalValue(String json) {
+        if (StrUtil.isBlank(json)) {
+            return false;
+        }
+        try {
+            JSONObject root = JSONUtil.parseObj(json);
+            if (!isLogicalCacheValue(root)) {
+                return false;
+            }
+            LocalDateTime expireTime = root.toBean(RedisData.class).getExpireTime();
+            return expireTime == null || !expireTime.isAfter(LocalDateTime.now());
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private boolean isLogicalCacheValue(JSONObject root) {
+        return root.containsKey("expireTime") && root.containsKey("data");
+    }
+
+    private <R> R toBean(Object value, Class<R> type) {
+        return JSONUtil.toBean(JSONUtil.toJsonStr(value), type);
+    }
+
+    private void putLocal(String key, Object value) {
+        if (value != null) {
+            localCache.put(key, JSONUtil.toJsonStr(value));
+        }
+    }
+
+    private void cacheNull(String key) {
+        stringRedisTemplate.opsForValue().set(key, "", CACHE_NULL_TTL, TimeUnit.MINUTES);
+    }
+
+    private String tryLock(String key) {
+        String token = UUID.randomUUID().toString();
+        Boolean success = stringRedisTemplate.opsForValue()
+                .setIfAbsent(key, token, LOCK_SHOP_TTL, TimeUnit.SECONDS);
+        return BooleanUtil.isTrue(success) ? token : null;
+    }
+
+    private void unlock(String key, String token) {
+        stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(key), token);
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        cacheRebuildExecutor.shutdown();
+    }
+
+    private static final class CacheRebuildThreadFactory implements ThreadFactory {
+        private final AtomicInteger sequence = new AtomicInteger();
+
+        @Override
+        public Thread newThread(Runnable runnable) {
+            Thread thread = new Thread(runnable, "cache-rebuild-" + sequence.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        }
     }
 }
