@@ -41,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
         "spring.datasource.initialization-mode=always",
         "spring.datasource.schema=classpath:db/hmdp.sql",
         "spring.redis.password=${TEST_REDIS_PASSWORD:}",
+        "spring.redis.database=${TEST_REDIS_DATABASE:15}",
         "spring.kafka.listener.auto-startup=false",
         "seckill.publisher.initial-delay-ms=3600000",
         "voucher-order.close.initial-delay-ms=3600000"
