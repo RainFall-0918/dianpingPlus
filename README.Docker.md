@@ -112,18 +112,18 @@ docker compose up -d --build
 
 ```bash
 # MySQL 配置
-MYSQL_ROOT_PASSWORD=REDACTED
+MYSQL_ROOT_PASSWORD=<your_mysql_password>
 
 # Redis 配置（留空表示无密码）
-REDIS_PASSWORD=
+REDIS_PASSWORD=<your_redis_password>
 
 # 后端应用配置
 SPRING_DATASOURCE_URL=jdbc:mysql://mysql:3306/db_hmdp?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=Asia/Shanghai
 SPRING_DATASOURCE_USERNAME=root
-SPRING_DATASOURCE_PASSWORD=REDACTED
+SPRING_DATASOURCE_PASSWORD=<your_mysql_password>
 SPRING_REDIS_HOST=redis
 SPRING_REDIS_PORT=6379
-SPRING_REDIS_PASSWORD=
+SPRING_REDIS_PASSWORD=<your_redis_password>
 SPRING_KAFKA_BOOTSTRAP_SERVERS=kafka:29092
 ```
 

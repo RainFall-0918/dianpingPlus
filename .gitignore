@@ -55,4 +55,5 @@ nginx-1.18.0/nginx.exe
 
 ### Docker ###
 .env
-.env.local
+.env.*
+!.env.example

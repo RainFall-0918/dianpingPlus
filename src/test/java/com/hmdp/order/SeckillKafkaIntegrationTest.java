@@ -41,7 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @SpringBootTest(properties = {
         "spring.datasource.url=${TEST_MYSQL_URL:jdbc:mysql://127.0.0.1:3306/db_hmdp_order_test?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=Asia/Shanghai&createDatabaseIfNotExist=true}",
-        "spring.datasource.password=${TEST_MYSQL_PASSWORD:REDACTED}",
+        "spring.datasource.password=${TEST_MYSQL_PASSWORD}",
         "spring.datasource.initialization-mode=always",
         "spring.datasource.schema=classpath:db/hmdp.sql",
         "spring.redis.password=${TEST_REDIS_PASSWORD:}",
