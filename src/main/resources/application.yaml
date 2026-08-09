@@ -49,6 +49,18 @@ spring:
     listener:
       ack-mode: manual_immediate
       concurrency: 3
+seckill:
+  publisher:
+    initial-delay-ms: 5000
+    retry-delay-ms: 15000
+    batch-size: 100
+voucher-order:
+  close:
+    timeout-minutes: ${VOUCHER_ORDER_CLOSE_TIMEOUT_MINUTES:15}
+    initial-delay-ms: ${VOUCHER_ORDER_CLOSE_INITIAL_DELAY_MS:10000}
+    fixed-delay-ms: ${VOUCHER_ORDER_CLOSE_FIXED_DELAY_MS:30000}
+    batch-size: ${VOUCHER_ORDER_CLOSE_BATCH_SIZE:100}
+    max-batches-per-run: ${VOUCHER_ORDER_CLOSE_MAX_BATCHES:10}
 cache:
   clean:
     retry:

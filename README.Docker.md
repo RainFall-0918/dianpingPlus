@@ -124,8 +124,32 @@ SPRING_DATASOURCE_PASSWORD=REDACTED
 SPRING_REDIS_HOST=redis
 SPRING_REDIS_PORT=6379
 SPRING_REDIS_PASSWORD=
-SPRING_KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+SPRING_KAFKA_BOOTSTRAP_SERVERS=kafka:29092
 ```
+
+The backend container uses Kafka at `kafka:29092`. An application started on the
+host uses the default `127.0.0.1:9092`; Kafka advertises both addresses.
+
+### Existing database volumes
+
+Fresh databases receive the seckill idempotency index from `hmdp.sql`. Apply the
+same index once when reusing an existing MySQL volume:
+
+```bash
+docker compose exec -T mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" db_hmdp' < src/main/resources/db/seckill_reliability_patch.sql
+docker compose exec -T mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" db_hmdp' < src/main/resources/db/voucher_order_timeout_patch.sql
+```
+
+The migration stops if historical duplicate `(user_id, voucher_id)` rows exist.
+Resolve those rows explicitly and rerun the script. Both scripts can be rerun;
+already present columns and indexes are left unchanged.
+
+### Seckill failure inspection
+
+Orders waiting for Kafka remain in the Redis sorted set
+`seckill:pending:index` and are retried by the backend. Consumer failures are
+retried three times and then retained in `seckill_order_topic.DLT` for manual
+inspection or replay.
 
 ### 数据持久化
 

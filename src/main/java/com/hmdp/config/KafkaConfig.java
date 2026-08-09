@@ -1,58 +1,95 @@
 package com.hmdp.config;
 
+import org.apache.kafka.common.TopicPartition;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.kafka.clients.admin.NewTopic;
+import org.springframework.boot.autoconfigure.kafka.ConcurrentKafkaListenerContainerFactoryConfigurer;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.kafka.ConcurrentKafkaListenerContainerFactoryConfigurer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
-import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.config.TopicBuilder;
 import org.springframework.kafka.core.ConsumerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.listener.SeekToCurrentErrorHandler;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.util.backoff.FixedBackOff;
+import org.apache.kafka.clients.admin.NewTopic;
 
 @Slf4j
 @Configuration
 public class KafkaConfig {
+
     public static final String SECKILL_ORDER_TOPIC = "seckill_order_topic";
+    public static final String SECKILL_ORDER_DLT_TOPIC = "seckill_order_topic.DLT";
     public static final String CACHE_UPDATE_TOPIC = "cache_update_topic";
     public static final String CACHE_CLEAN_TOPIC = "cache_clean_topic";
     public static final String CACHE_CLEAN_LISTENER_ID = "cacheCleanListener";
 
-    // 创建Kafka主题
     @Bean
-    public NewTopic seckillOrderTopic(){
+    public NewTopic seckillOrderTopic() {
         return TopicBuilder.name(SECKILL_ORDER_TOPIC)
-                .partitions(6)  // 增加分区数提高并发
+                .partitions(6)
                 .replicas(1)
-                .config("retention.ms", "86400000") // 保留24小时
-                .config("segment.bytes", "104857600") // 100MB段大小
+                .config("retention.ms", "86400000")
+                .config("segment.bytes", "104857600")
                 .build();
     }
 
-    // 创建缓存更新主题
     @Bean
-    public NewTopic cacheUpdateTopic(){
+    public NewTopic seckillOrderDltTopic() {
+        return TopicBuilder.name(SECKILL_ORDER_DLT_TOPIC)
+                .partitions(6)
+                .replicas(1)
+                .config("retention.ms", "604800000")
+                .build();
+    }
+
+    @Bean
+    public NewTopic cacheUpdateTopic() {
         return TopicBuilder.name(CACHE_UPDATE_TOPIC)
                 .partitions(3)
                 .replicas(1)
-                .config("retention.ms", "43200000") // 12小时
+                .config("retention.ms", "43200000")
                 .build();
     }
 
-    // 创建缓存清理主题
     @Bean
-    public NewTopic cacheCleanTopic(){
+    public NewTopic cacheCleanTopic() {
         return TopicBuilder.name(CACHE_CLEAN_TOPIC)
                 .partitions(2)
                 .replicas(1)
-                .config("retention.ms", "86400000") // 24小时
+                .config("retention.ms", "86400000")
                 .build();
+    }
+
+    @Bean
+    public SeekToCurrentErrorHandler seckillErrorHandler(KafkaTemplate<String, Object> kafkaTemplate) {
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+                kafkaTemplate,
+                (record, exception) -> new TopicPartition(SECKILL_ORDER_DLT_TOPIC, record.partition())
+        );
+        SeekToCurrentErrorHandler errorHandler = new SeekToCurrentErrorHandler(
+                recoverer,
+                new FixedBackOff(1000L, 3L)
+        );
+        errorHandler.setCommitRecovered(true);
+        return errorHandler;
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<Object, Object> seckillKafkaListenerContainerFactory(
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
+            ConsumerFactory<Object, Object> consumerFactory,
+            @Qualifier("seckillErrorHandler") SeekToCurrentErrorHandler seckillErrorHandler) {
+        ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
+                new ConcurrentKafkaListenerContainerFactory<>();
+        configurer.configure(factory, consumerFactory);
+        factory.setErrorHandler(seckillErrorHandler);
+        return factory;
     }
 
     @Bean

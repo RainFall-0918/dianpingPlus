@@ -12,7 +12,7 @@ COPY src ./src
 RUN mvn clean package -DskipTests -B
 
 # 第二阶段：运行应用
-FROM openjdk:8-jre-slim
+FROM eclipse-temurin:8-jre-jammy
 
 WORKDIR /app
 
@@ -30,7 +30,7 @@ ENV JAVA_OPTS="-Xms256m -Xmx512m -XX:+UseG1GC -XX:+HeapDumpOnOutOfMemoryError"
 
 # 健康检查
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
-  CMD curl -f http://localhost:8081/shop-type/list || exit 1
+  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8081' || exit 1
 
 # 启动应用
 ENTRYPOINT ["sh", "-c", "java ${JAVA_OPTS} -jar app.jar ${SPRING_OPTS}"]

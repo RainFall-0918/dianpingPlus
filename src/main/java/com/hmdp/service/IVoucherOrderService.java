@@ -11,6 +11,8 @@ public interface IVoucherOrderService extends IService<VoucherOrder> {
 
     Result seckillVoucher(Long voucherId);
 
+    Result payVoucherOrder(Long orderId);
+
     void createVoucherOrder(SeckillMessage message);
 
     @Transactional

@@ -18,6 +18,10 @@ public class RedisConstants {
 
     public static final String SECKILL_STOCK_KEY = "seckill:stock:";
     public static final String SECKILL_ORDER_KEY = "seckill:order:";
+    public static final String SECKILL_PENDING_KEY = "seckill:pending:";
+    public static final String SECKILL_PENDING_INDEX_KEY = "seckill:pending:index";
+    public static final String SECKILL_CLOSE_COMPENSATED_KEY = "seckill:close:compensated:";
+    public static final long SECKILL_CLOSE_COMPENSATED_TTL_SECONDS = 7 * 24 * 60 * 60L;
     public static final Long SECKILL_ORDER_TTL = 3600L; //
     // 缓存TTL设置
     public static final Long SECKILL_STOCK_TTL = 30L; // 秒杀库存缓存30分钟

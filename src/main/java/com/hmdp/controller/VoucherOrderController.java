@@ -29,4 +29,9 @@ public class VoucherOrderController {
     public Result seckillVoucher(@PathVariable("id") Long voucherId) {
         return voucherOrderService.seckillVoucher(voucherId);
     }
+
+    @PostMapping("/{id}/pay")
+    public Result payVoucherOrder(@PathVariable("id") Long orderId) {
+        return voucherOrderService.payVoucherOrder(orderId);
+    }
 }

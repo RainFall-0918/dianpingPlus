@@ -1,10 +1,7 @@
 package com.hmdp.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hmdp.dto.Result;
-import com.hmdp.dto.SeckillStockInfo;
 import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.Voucher;
 import com.hmdp.mapper.VoucherMapper;
@@ -16,7 +13,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
+import java.time.ZoneId;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static com.hmdp.utils.constants.RedisConstants.SECKILL_STOCK_KEY;
 
@@ -31,6 +32,8 @@ import static com.hmdp.utils.constants.RedisConstants.SECKILL_STOCK_KEY;
 @Slf4j
 @Service
 public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> implements IVoucherService {
+
+    private static final ZoneId SECKILL_ZONE = ZoneId.of("Asia/Shanghai");
 
     @Resource
     private ISeckillVoucherService seckillVoucherService;
@@ -57,18 +60,25 @@ public class VoucherServiceImpl extends ServiceImpl<VoucherMapper, Voucher> impl
         seckillVoucher.setBeginTime(voucher.getBeginTime());
         seckillVoucher.setEndTime(voucher.getEndTime());
         seckillVoucherService.save(seckillVoucher);
-        // 保存秒杀库存信息到Redis中（JSON格式，包含完整信息）
-        SeckillStockInfo stockInfo = new SeckillStockInfo(
-                voucher.getStock(),
-                voucher.getBeginTime(),
-                voucher.getEndTime()
+        writeSeckillStock(voucher);
+    }
+
+    private void writeSeckillStock(Voucher voucher) {
+        String stockKey = SECKILL_STOCK_KEY + voucher.getId();
+        long beginTime = voucher.getBeginTime().atZone(SECKILL_ZONE).toEpochSecond();
+        long endTime = voucher.getEndTime().atZone(SECKILL_ZONE).toEpochSecond();
+
+        Map<String, String> stockInfo = new HashMap<>();
+        stockInfo.put("stock", String.valueOf(voucher.getStock()));
+        stockInfo.put("beginTime", String.valueOf(beginTime));
+        stockInfo.put("endTime", String.valueOf(endTime));
+
+        // Delete the legacy JSON value before changing this key to a Redis hash.
+        stringRedisTemplate.delete(stockKey);
+        stringRedisTemplate.opsForHash().putAll(stockKey, stockInfo);
+        stringRedisTemplate.expireAt(
+                stockKey,
+                Date.from(voucher.getEndTime().plusDays(1).atZone(SECKILL_ZONE).toInstant())
         );
-        try {
-            String json = new ObjectMapper().writeValueAsString(stockInfo);
-            stringRedisTemplate.opsForValue().set(SECKILL_STOCK_KEY + voucher.getId(), json);
-        } catch (JsonProcessingException e) {
-            log.error("Redis存储秒杀信息失败", e);
-            throw new RuntimeException("Redis存储秒杀信息失败");
-        }
     }
 }

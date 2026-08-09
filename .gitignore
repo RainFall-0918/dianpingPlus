@@ -32,6 +32,9 @@ build/
 ### VS Code ###
 .vscode/
 
+### Local AI tools ###
+.claude/
+
 ### Frontend ###
 node_modules/
 dist/

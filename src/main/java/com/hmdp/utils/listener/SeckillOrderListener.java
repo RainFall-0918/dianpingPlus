@@ -17,7 +17,11 @@ public class SeckillOrderListener {
     @Resource
     private IVoucherOrderService voucherOrderService;
 
-    @KafkaListener(topics = KafkaConfig.SECKILL_ORDER_TOPIC, groupId = "seckill_group")
+    @KafkaListener(
+            topics = KafkaConfig.SECKILL_ORDER_TOPIC,
+            groupId = "seckill_group",
+            containerFactory = "seckillKafkaListenerContainerFactory"
+    )
     public void listenSeckillOrder(@Payload SeckillMessage message, Acknowledgment ack) {
         log.info("接收到秒杀订单信息:{}", message);
         try {
@@ -25,8 +29,8 @@ public class SeckillOrderListener {
             // 手动确认消息
             ack.acknowledge();
         } catch (Exception e) {
-            log.error("处理秒杀订单失败:{}", message, e);
-            // TODO 可以添加重试机制或死信队列处理
+            log.error("Failed to process seckill order: {}", message, e);
+            throw new IllegalStateException("Failed to process seckill order " + message.getOrderId(), e);
         }
     }
 }
